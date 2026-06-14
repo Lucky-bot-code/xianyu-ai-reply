@@ -1,6 +1,7 @@
 import base64
 import json
 import asyncio
+import os
 import threading
 import time
 
@@ -11,6 +12,7 @@ from goofish_apis import XianyuApis
 from utils.goofish_utils import generate_mid, generate_uuid, trans_cookies, generate_device_id, decrypt, \
     get_session_cookies_str
 from message import Message, make_text, make_image
+from ai_agent import generate_reply, should_reply
 
 
 class XianyuLive:
@@ -35,7 +37,7 @@ class XianyuLive:
             "Accept-Encoding": "gzip, deflate, br, zstd",
             "Accept-Language": "zh-CN,zh;q=0.9",
         }
-        async with websockets.connect(self.base_url, extra_headers=headers) as websocket:
+        async with websockets.connect(self.base_url, additional_headers=headers) as websocket:
             asyncio.create_task(self.init(websocket))
             send_mid = generate_mid()
             msg = {
@@ -267,7 +269,7 @@ class XianyuLive:
             "Accept-Language": "zh-CN,zh;q=0.9",
         }
         threading.Thread(target=self.user_alive).start()
-        async with websockets.connect(self.base_url, extra_headers=headers) as websocket:
+        async with websockets.connect(self.base_url, additional_headers=headers) as websocket:
             asyncio.create_task(self.init(websocket))
             asyncio.create_task(self.heart_beat(websocket))
             async for message in websocket:
@@ -291,47 +293,69 @@ class XianyuLive:
                 await self.handle_message(message, websocket)
 
     async def handle_message(self, message, websocket):
+        # 只处理包含私信 push 的消息
         try:
-            data = message["body"]["syncPushPackage"]["data"][0]["data"]
-            data = json.loads(data)
-            # logger.info(f"无需解密 message: {data}")
-        except Exception as e:
+            encrypted_data = message["body"]["syncPushPackage"]["data"][0]["data"]
+        except (KeyError, IndexError, TypeError):
+            return
+
+        # 先尝试直接解析 JSON（明文消息）
+        try:
+            data = json.loads(encrypted_data)
+        except Exception:
+            # 不是明文，尝试解密
             try:
-                data = decrypt(data)
-                message = json.loads(data)
-                # logger.info(f"解密的 message: {message}")
+                data = json.loads(decrypt(encrypted_data))
+            except Exception:
+                return
 
-                send_user_name = message["1"]["10"]["reminderTitle"]
-                send_user_id = message["1"]["10"]["senderUserId"]
-                send_message = message["1"]["10"]["reminderContent"]
-                logger.info(f"user: {send_user_name}, 发送给我的信息 message: {send_message}")
+        try:
+            send_user_name = data["1"]["10"]["reminderTitle"]
+            send_user_id = data["1"]["10"]["senderUserId"]
+            send_message = data["1"]["10"]["reminderContent"]
+            logger.info(f"user: {send_user_name}({send_user_id}), message: {send_message}")
 
-                cid = message["1"]["2"]
-                cid = cid.split('@')[0]
+            # 跳过自己发的消息
+            if send_user_id == self.myid:
+                return
 
-                # 回复文字
-                # reply = f'Hello, {send_user_name}! I am a robot. I am not available now. I will reply to you later.'
-                reply = f'{send_user_name} 说了: {send_message}'
+            cid = data["1"]["2"]
+            cid = cid.split('@')[0]
+
+            # AI 自动回复
+            reply = generate_reply(send_user_id, send_user_name, send_message)
+            if reply:
+                logger.info(f"AI reply to {send_user_name}: {reply}")
                 await self.send_msg(websocket, cid, send_user_id, make_text(reply))
-
-                # 回复图片
-                # res_json = self.xianyu.upload_media(r"D:\Desktop\1.png")
-                # image_object = res_json["object"]
-                # width, height = map(int, image_object["pix"].split('x'))
-                # await self.send_msg(websocket, cid, send_user_id, make_image(image_object["url"], width, height))
-            except Exception as e:
-                pass
+            else:
+                logger.info(f"Ignored message from {send_user_name}: rate_limited or system message")
+        except Exception:
+            pass
 
 
 if __name__ == '__main__':
-    cookies_str = r''
+    import os
+
+    # 优先读缓存 Cookie，过期了再重新登录
+    cookie_file = os.path.join(os.path.dirname(__file__), '.cookies.txt')
+    if os.path.exists(cookie_file):
+        with open(cookie_file) as f:
+            cookies_str = f.read().strip()
+        print(f"使用已缓存的 Cookie ({cookie_file})")
+    else:
+        from goofish_apis import qrcode_login
+        from utils.goofish_utils import get_session_cookies_str
+
+        print("=" * 50)
+        print("首次使用需要扫码登录")
+        print("先运行: python qr_login_desktop.py （二维码保存到桌面）")
+        print("=" * 50)
+        api = qrcode_login()
+        cookies_str = get_session_cookies_str(api.session)
+        with open(cookie_file, 'w') as f:
+            f.write(cookies_str)
+        print(f"\n登录成功！Cookie 已缓存\n")
+
+    # 启动 AI 自动回复
     xianyuLive = XianyuLive(cookies_str)
-
-    # 1 获取全部聊天记录
-    # cid = '47812870000'
-    # all_messages = asyncio.run(xianyuLive.list_all_conversations(cid))
-    # for message in all_messages:
-    #     print(message)
-
-    # 2 常驻进程 用于接收消息和自动回复
     asyncio.run(xianyuLive.main())

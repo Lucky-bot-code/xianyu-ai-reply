@@ -1,2 +1,7 @@
 requests
 loguru
+openai
+python-dotenv
+websockets
+blackboxprotobuf
+PyExecJS
